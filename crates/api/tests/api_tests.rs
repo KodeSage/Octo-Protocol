@@ -1067,6 +1067,141 @@ async fn list_sponsored_transactions_requires_auth() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// limit=0 and limit=-1 must both be rejected with a "at least 1" message,
+/// exercising the `limit < 1` guard directly (not just relying on the default).
+#[tokio::test]
+async fn sponsored_tx_limit_zero_and_negative_are_rejected() {
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let app = build_router(state.clone());
+    let token = auth_token(&app).await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_auth("/v1/wallets", &token))
+        .await
+        .unwrap();
+    let wallet_id = body_json(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for limit in ["0", "-1"] {
+        let uri =
+            format!("/v1/wallets/{wallet_id}/sponsored-transactions?limit={limit}");
+        let resp = app.clone().oneshot(get_auth(&uri, &token)).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "limit={limit} must be rejected"
+        );
+        let j = body_json(resp).await;
+        assert!(
+            j["message"].as_str().unwrap().contains("at least 1"),
+            "limit={limit} message should mention 'at least 1', got: {}",
+            j["message"]
+        );
+    }
+}
+
+/// limit=201 (one past the max) must be rejected with a message mentioning 200.
+#[tokio::test]
+async fn sponsored_tx_limit_201_is_rejected() {
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let app = build_router(state.clone());
+    let token = auth_token(&app).await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_auth("/v1/wallets", &token))
+        .await
+        .unwrap();
+    let wallet_id = body_json(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let uri = format!("/v1/wallets/{wallet_id}/sponsored-transactions?limit=201");
+    let resp = app.oneshot(get_auth(&uri, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let j = body_json(resp).await;
+    assert!(
+        j["message"].as_str().unwrap().contains("200"),
+        "message should mention the 200 max, got: {}",
+        j["message"]
+    );
+}
+
+/// The exact accepted boundaries limit=1 and limit=200 must both succeed,
+/// guarding against an off-by-one in the `> 200` / `< 1` comparisons.
+#[tokio::test]
+async fn sponsored_tx_limit_boundaries_1_and_200_succeed() {
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let app = build_router(state.clone());
+    let token = auth_token(&app).await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_auth("/v1/wallets", &token))
+        .await
+        .unwrap();
+    let wallet_id = body_json(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for limit in ["1", "200"] {
+        let uri =
+            format!("/v1/wallets/{wallet_id}/sponsored-transactions?limit={limit}");
+        let resp = app.clone().oneshot(get_auth(&uri, &token)).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "limit={limit} is a valid boundary and must succeed"
+        );
+    }
+}
+
+/// A status filter value outside the {pending, confirmed, failed} set must be
+/// rejected with a 400 whose message enumerates the allowed values.
+#[tokio::test]
+async fn sponsored_tx_invalid_status_filter_is_rejected() {
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let app = build_router(state.clone());
+    let token = auth_token(&app).await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_auth("/v1/wallets", &token))
+        .await
+        .unwrap();
+    let wallet_id = body_json(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let uri =
+        format!("/v1/wallets/{wallet_id}/sponsored-transactions?status=bogus");
+    let resp = app.oneshot(get_auth(&uri, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let j = body_json(resp).await;
+    assert!(
+        j["message"]
+            .as_str()
+            .unwrap()
+            .contains("pending, confirmed, failed"),
+        "message should list the allowed statuses, got: {}",
+        j["message"]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Pagination tests
 // ---------------------------------------------------------------------------
