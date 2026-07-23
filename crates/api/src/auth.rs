@@ -47,7 +47,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use base64::Engine;
-use chrono::Utc;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -81,6 +80,11 @@ pub struct Claims {
     pub sub: String,
     /// Expiry (unix seconds).
     pub exp: i64,
+    /// Unique token id (nonce). Makes every issued token distinct even when two are minted in the
+    /// same second (e.g. a refresh immediately after login), so the deny-list can revoke them
+    /// individually. Defaulted for backward-compatibility with any token minted before this field.
+    #[serde(default)]
+    pub jti: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -175,13 +179,26 @@ pub async fn refresh(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Envelope<AuthResponse>>> {
-    let user_id = authenticate(&headers, &state)?;
+    // Authenticate (signature + expiry + deny-list); rejects an already-revoked token.
+    let user_id = authenticate(&headers, &state).await?;
     let user = state
         .store()
         .get_user(user_id)
         .await
         .map_err(|_| ApiError::Internal)?
         .ok_or(ApiError::NotFound)?;
+
+    // Revoke the presented token so it cannot be replayed after this refresh.
+    let old_token = bearer(&headers).ok_or(ApiError::Unauthorized)?.to_string();
+    let claims = verify_token(state.jwt_secret(), &old_token).ok_or(ApiError::Unauthorized)?;
+    let token_hash = hash_token(&old_token);
+    let expires_at =
+        chrono::DateTime::from_timestamp(claims.exp, 0).unwrap_or_else(chrono::Utc::now);
+    state
+        .store()
+        .denylist_token(&token_hash, user.id, expires_at)
+        .await
+        .map_err(|_| ApiError::Internal)?;
 
     crate::audit::record(
         &state,
@@ -230,18 +247,11 @@ pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Envelope<serde_json::Value>>> {
-    // Extract and validate the token *before* denylisting it — also gives us the user_id and exp.
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or(ApiError::Unauthorized)?;
-
+    // Authenticate (signature + expiry + deny-list); a second logout of an already-revoked token
+    // is therefore rejected with 401 rather than silently re-revoked.
+    let user_id = authenticate(&headers, &state).await?;
+    let token = bearer(&headers).ok_or(ApiError::Unauthorized)?;
     let claims = verify_token(state.jwt_secret(), token).ok_or(ApiError::Unauthorized)?;
-    let user_id = claims
-        .sub
-        .parse::<Uuid>()
-        .map_err(|_| ApiError::Unauthorized)?;
 
     // Deny-list the token so it cannot be replayed.
     let token_hash = hash_token(token);
@@ -308,7 +318,11 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 fn issue_token(secret: &[u8], user_id: Uuid) -> Result<String, ApiError> {
-    let claims = Claims { sub: user_id.to_string(), exp: now_secs() + TOKEN_TTL_SECS };
+    let claims = Claims {
+        sub: user_id.to_string(),
+        exp: now_secs() + TOKEN_TTL_SECS,
+        jti: Uuid::new_v4().to_string(),
+    };
     let payload = serde_json::to_vec(&claims).map_err(|_| ApiError::Internal)?;
     let signing_input = format!("{JWT_HEADER_B64}.{}", b64(&payload));
     let sig = sign_hs256(secret, signing_input.as_bytes());

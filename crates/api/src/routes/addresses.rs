@@ -5,7 +5,7 @@
 //! `docs/deposit-model.md`).
 
 use crate::auth::authorize_wallet;
-use crate::error::{ApiError, ApiResult, Envelope};
+use crate::error::{ApiResult, Envelope};
 use crate::json::parse_optional;
 use crate::routes::wallets::ListParams;
 use crate::state::AppState;
@@ -137,7 +137,7 @@ pub async fn list_addresses(
             id: a.id,
             customer_ref: a.customer_ref,
             muxed_address: a.muxed_address,
-            base_address: base.clone(),
+            base_address: wallet.stellar_account_g.clone(),
             memo_id: a.muxed_id,
             metadata: a.metadata,
         })

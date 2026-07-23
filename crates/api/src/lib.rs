@@ -16,8 +16,11 @@ mod state;
 pub use error::{ApiError, ApiResult, Envelope};
 pub use state::AppState;
 
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::Router;
+use axum::{Json, Router};
+use serde_json::{json, Value};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 
@@ -36,7 +39,6 @@ pub fn build_router(state: AppState) -> Router {
         .allow_headers(Any);
 
     Router::new()
-        .layer(RequestBodyLimitLayer::new(REQUEST_BODY_LIMIT))
         .route("/health", get(health))
         .route("/v1/auth/signup", post(auth::signup))
         .route("/v1/auth/login", post(auth::login))
@@ -71,11 +73,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/wallets/:id/webhooks/:endpoint_id",
-            axum::routing::delete(routes::webhooks::delete_webhook),
-        )
-        .route(
-            "/v1/wallets/:id/webhooks/:endpoint_id/deliveries",
-            get(routes::webhooks::list_deliveries),
+            delete(routes::webhooks::delete_webhook),
         )
         .route(
             "/v1/wallets/:id/api-key",
@@ -96,11 +94,12 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/wallets/:id/sponsored-transactions",
             get(routes::sponsor::list_sponsored_transactions),
         )
-        .layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(handle_errors))
-                .layer(cors),
-        )
+        // Innermost: bound the buffered request body so a huge payload is rejected with 413
+        // before any handler runs. `envelope_413` then rewrites that bare 413 into the standard
+        // `{ statusCode, message, data }` envelope so error responses stay uniform.
+        .layer(RequestBodyLimitLayer::new(REQUEST_BODY_LIMIT))
+        .layer(axum::middleware::map_response(envelope_413))
+        .layer(cors)
         .with_state(state)
 }
 
@@ -109,24 +108,19 @@ async fn health() -> &'static str {
     "ok"
 }
 
-/// Custom error handler to wrap oversized body rejections (413) in the standard envelope.
-async fn handle_errors(err: BoxError) -> Response {
-    if err.is::<tower::timeout::error::Elapsed>() {
-        return (StatusCode::REQUEST_TIMEOUT, "Request timed out").into_response();
-    }
-
-    if err.is::<axum::extract::rejection::PayloadTooLarge>() {
-        return error::Envelope::error(
+/// Rewrite a bare `413 Payload Too Large` (from [`RequestBodyLimitLayer`]) into the standard
+/// response envelope, so oversized-body errors match every other error shape the API returns.
+async fn envelope_413(resp: Response) -> Response {
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return (
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Request body too large".to_string(),
-            None,
+            Json(json!({
+                "statusCode": StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                "message": "Request body too large",
+                "data": Value::Null,
+            })),
         )
-        .into_response();
+            .into_response();
     }
-
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("Unhandled internal error: {}", err),
-    )
-        .into_response()
+    resp
 }

@@ -16,7 +16,7 @@
 //! There is no equivalent of `submit_transaction` in this crate, so the submit-asymmetry rule
 //! does not apply here.
 
-use octo_resilience::{execute, CallKind, CircuitBreaker, ResilienceError, RetryPolicy};
+use octo_resilience::{execute, CallKind, CircuitBreaker, Retriable, ResilienceError, RetryPolicy};
 use serde::Deserialize;
 
 /// Errors talking to Horizon.
@@ -201,5 +201,13 @@ impl std::fmt::Display for IngestFetchError {
             Self::Decode => write!(f, "decode error"),
             Self::Permanent => write!(f, "permanent error"),
         }
+    }
+}
+
+impl Retriable for IngestFetchError {
+    fn is_retriable(&self) -> bool {
+        // Only transient transport failures are retried; decode/permanent errors won't fix
+        // themselves on a re-request.
+        matches!(self, Self::Transport)
     }
 }

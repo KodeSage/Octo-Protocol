@@ -238,6 +238,17 @@ pub enum CallKind {
     Submit,
 }
 
+/// Classifies an error as transient (worth retrying, and a signal the dependency is unhealthy)
+/// or permanent (a definitive answer such as a 404 that must not be retried).
+///
+/// Only transient failures are retried and counted toward opening the circuit breaker; a permanent
+/// error is returned immediately and left off the circuit's failure ledger, so an expected
+/// outcome like "account not found" never contributes to tripping the breaker.
+pub trait Retriable {
+    /// `true` if this error is transient and the call should be retried.
+    fn is_retriable(&self) -> bool;
+}
+
 /// Execute `f` with retry-and-circuit-breaker protection.
 ///
 /// - If `kind == CallKind::Submit`, `f` is attempted at most **once** regardless of the retry
@@ -252,7 +263,7 @@ pub enum CallKind {
 /// - `Ok(T)` — the call succeeded.
 /// - `Err(ResilienceError::Circuit)` — the circuit was open (no network call made).
 /// - `Err(ResilienceError::Exhausted(e))` — all attempts failed; `e` is the last error.
-pub async fn execute<F, Fut, T, E>(
+pub async fn execute<Fut, T, E>(
     circuit: &CircuitBreaker,
     policy: &RetryPolicy,
     kind: CallKind,
@@ -260,7 +271,7 @@ pub async fn execute<F, Fut, T, E>(
 ) -> Result<T, ResilienceError<E>>
 where
     Fut: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Debug,
+    E: Retriable + std::fmt::Debug,
 {
     circuit.check().map_err(|_| ResilienceError::Circuit)?;
 
@@ -278,6 +289,11 @@ where
                 return Ok(val);
             }
             Err(e) => {
+                // A permanent error (e.g. a 404) is a definitive answer: don't retry it, and don't
+                // hold it against the circuit — only genuine service failures should trip the breaker.
+                if !e.is_retriable() {
+                    return Err(ResilienceError::Exhausted(e));
+                }
                 circuit.on_failure();
                 // Re-check: if this failure just opened the circuit, stop retrying.
                 if circuit.check().is_err() {
@@ -397,6 +413,19 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+
+    // The fault-injection tests use bare `&str` / `()` as their error type; treat those as
+    // transient so the existing retry/circuit assertions exercise the retrying path.
+    impl Retriable for &str {
+        fn is_retriable(&self) -> bool {
+            true
+        }
+    }
+    impl Retriable for () {
+        fn is_retriable(&self) -> bool {
+            true
+        }
+    }
 
     // --- RetryPolicy ---------------------------------------------------------
 

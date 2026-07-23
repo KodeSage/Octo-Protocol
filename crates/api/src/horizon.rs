@@ -20,7 +20,7 @@
 //! re-funding an already-funded account is a no-op).
 
 use crate::error::ApiError;
-use octo_resilience::{execute, CallKind, CircuitBreaker, ResilienceError, RetryPolicy};
+use octo_resilience::{execute, CallKind, CircuitBreaker, ResilienceError, Retriable, RetryPolicy};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -244,30 +244,44 @@ impl Horizon {
             self.base_url.trim_end_matches('/'),
             account_g
         );
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|_| ApiError::Internal)?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(ApiError::NotFound);
-        }
-        if !resp.status().is_success() {
-            return Err(ApiError::Internal);
-        }
-        let account: AccountResponse = resp.json().await.map_err(|_| ApiError::Internal)?;
-        let sequence = account
-            .sequence
-            .parse::<i64>()
-            .map_err(|_| ApiError::Internal)?;
-        Ok(AccountInfo {
-            balances: account.balances,
-            sequence,
-            subentry_count: account.subentry_count,
-            num_sponsoring: account.num_sponsoring,
-            num_sponsored: account.num_sponsored,
+        let http = self.http.clone();
+        let result = execute(&self.circuit, &self.retry, CallKind::ReadOnly, || {
+            let url = url.clone();
+            let http = http.clone();
+            async move {
+                let resp = http
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|_| FetchError::Transport)?;
+
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Err(FetchError::NotFound);
+                }
+                if resp.status().is_server_error() {
+                    return Err(FetchError::Transport); // retriable
+                }
+                if !resp.status().is_success() {
+                    return Err(FetchError::Permanent);
+                }
+                let account: AccountResponse =
+                    resp.json().await.map_err(|_| FetchError::Permanent)?;
+                let sequence = account
+                    .sequence
+                    .parse::<i64>()
+                    .map_err(|_| FetchError::Permanent)?;
+                Ok(AccountInfo {
+                    balances: account.balances,
+                    sequence,
+                    subentry_count: account.subentry_count,
+                    num_sponsoring: account.num_sponsoring,
+                    num_sponsored: account.num_sponsored,
+                })
+            }
         })
+        .await;
+
+        map_result(result)
     }
 
     /// Submit a signed transaction (base64 XDR envelope) to Horizon.
@@ -290,45 +304,26 @@ impl Horizon {
             .await
             .map_err(|_| ApiError::Internal)?;
 
-        let result = execute(&self.circuit, &self.retry, CallKind::Submit, || {
-            let url = url.clone();
-            let http = http.clone();
-            let xdr = xdr.clone();
-            async move {
-                let resp = http
-                    .post(&url)
-                    .form(&[("tx", &xdr)])
-                    .send()
-                    .await
-                    .map_err(|_| FetchError::Transport)?;
-
-                let status = resp.status();
-                let body: SubmitResponse = match resp.json().await {
-                    Ok(b) => b,
-                    Err(_) => {
-                        if status.is_success() {
-                            return Err(FetchError::Transport);
-                        }
-                        return Err(FetchError::TxRejected);
-                    }
-                };
-                Ok(SubmitResult {
-                    hash: body.hash,
-                    successful: body.successful,
-                    ledger: body.ledger,
-                })
+        // Horizon returns 400 with a problem document when the tx is rejected (e.g. bad seq, no
+        // balance). Treat a parseable hash as "submitted but failed"; otherwise it's an error.
+        let status = resp.status();
+        let body: SubmitResponse = match resp.json().await {
+            Ok(b) => b,
+            Err(_) => {
+                if status.is_success() {
+                    return Err(ApiError::Internal);
+                }
+                // Rejected with no parseable hash → surface as a bad-request to the caller.
+                return Err(ApiError::BadRequest(
+                    "transaction rejected by network".into(),
+                ));
             }
+        };
+        Ok(SubmitResult {
+            hash: body.hash,
+            successful: body.successful,
+            ledger: body.ledger,
         })
-        .await;
-
-        match result {
-            Ok(r) => Ok(r),
-            Err(ResilienceError::Circuit) => Err(ApiError::Internal),
-            Err(ResilienceError::Exhausted(FetchError::TxRejected)) => {
-                Err(ApiError::BadRequest("transaction rejected by network".into()))
-            }
-            Err(ResilienceError::Exhausted(_)) => Err(ApiError::Internal),
-        }
     }
 }
 
@@ -358,6 +353,14 @@ impl std::fmt::Display for FetchError {
             Self::Permanent => write!(f, "permanent error"),
             Self::TxRejected => write!(f, "transaction rejected"),
         }
+    }
+}
+
+impl Retriable for FetchError {
+    fn is_retriable(&self) -> bool {
+        // Only transport-level failures (timeouts, 5xx) are worth retrying; 404s and other
+        // definitive responses are permanent.
+        matches!(self, Self::Transport)
     }
 }
 
@@ -433,6 +436,8 @@ mod tests {
                 .build()
                 .unwrap(),
             base_url,
+            circuit: CircuitBreaker::new(5, std::time::Duration::from_secs(30)),
+            retry: RetryPolicy::default(),
         };
 
         let result = horizon.balances("GABCDEFGHIJKLMNOPQRSTUVWXYZ").await;

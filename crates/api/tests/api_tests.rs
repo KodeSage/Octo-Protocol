@@ -143,34 +143,31 @@ async fn request_body_at_the_configured_limit_succeeds() {
 }
 
 #[tokio::test]
-async fn test_oversized_body_returns_envelope() {
+async fn oversized_body_returns_enveloped_413() {
     let Some(state) = test_state().await else {
         return;
     };
     let app = build_router(state);
-    
-    // إرسال طلب كبير جداً (أكبر من الحد المسموح به عادة)
+
+    // A body far larger than REQUEST_BODY_LIMIT must be rejected before any handler runs.
     let resp = app
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/wallets")
                 .header("Content-Type", "application/json")
-                .body(Body::from(vec![0; 1024 * 1024 * 10])) // 10MB
+                .body(Body::from(vec![0u8; 1024 * 1024 * 10])) // 10 MiB
                 .unwrap(),
         )
         .await
         .unwrap();
 
-    // التحقق من أننا نرجع 413
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    
-    // التحقق من أن الجسم (body) يطابق الـ Envelope
-    let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-    let envelope: Envelope = serde_json::from_slice(&bytes).expect("Response should be a valid Envelope");
-    
-    assert_eq!(envelope.status_code, 413);
-    assert!(!envelope.message.is_empty());
+
+    // The 413 must still use the standard `{ statusCode, message, data }` envelope.
+    let j = body_json(resp).await;
+    assert_eq!(j["statusCode"].as_u64(), Some(413));
+    assert!(!j["message"].as_str().unwrap_or("").is_empty());
 }
 
 #[tokio::test]
@@ -215,7 +212,7 @@ async fn addresses_return_both_forms_and_share_base() {
     let uri = format!("/v1/wallets/{wallet_id}/addresses");
     let resp = app.oneshot(get_auth(&uri, &token)).await.unwrap();
     let list = body_json(resp).await;
-    assert_eq!(list["data"].as_array().unwrap().len(), 2);
+    assert_eq!(list["data"]["data"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -241,7 +238,7 @@ async fn transactions_endpoint_returns_list() {
     let resp = app.clone().oneshot(get_auth(&uri, &token)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let j = body_json(resp).await;
-    assert_eq!(j["data"].as_array().unwrap().len(), 0);
+    assert_eq!(j["data"]["data"].as_array().unwrap().len(), 0);
 
     // Unknown wallet (authed user) → 404.
     let uri = format!("/v1/wallets/{}/transactions", uuid::Uuid::new_v4());
@@ -567,15 +564,6 @@ async fn api_key_for(app: &axum::Router, token: &str, wallet_id: &str) -> String
         .as_str()
         .unwrap()
         .to_string()
-}
-
-fn delete_auth(uri: &str, token: &str) -> Request<Body> {
-    Request::builder()
-        .method("DELETE")
-        .uri(uri)
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::empty())
-        .unwrap()
 }
 
 #[tokio::test]
